@@ -74,6 +74,15 @@ class Imma1Subset(PgIMMA, PgSubset):
          'BKT' : ['at']
       }
       self.TRIMS = {'sst' : 0, 'at' : 0, 'd' : 0, 'w' : 0, 'slp' : 0, 'wbt' : 0, 'dpt' : 0, 'rh' : 0}
+      # fields read by TRIMQC2()/GETTRF()/not_match_iopts() and the trimming, in addition to the
+      # selected variables; only these are queried, instead of all fields of each attm
+      self.TRIMFLDS = {
+         'icoreloc' : ['yr', 'lat', 'lon'],
+         'icorereg' : ['sst', 'at', 'd', 'w', 'slp', 'wbt', 'dpt'],
+         'iicoads' : ['dck', 'sid', 'pt', 'dups', 'nqcs', 'trms', 'b10', 'nd', 'qce', 'lz', 'qcz'],
+         'iimmt5' : ['rh']
+      }
+      self.QFIELDS = {}  # cached query field list per attm name
       # Optional attms for subset. Append var-list to Replace <OPTATTMS> in the README template file
       self.OPTATTMS = {
          'headline' : "<h2>Details for optional selections</h2>\n<ul>\n",
@@ -416,7 +425,7 @@ class Imma1Subset(PgIMMA, PgSubset):
                bdate = dates[0]
                edate = dates[1]
                pgrec = {'data_format' : 'ASCII'}
-               fcnt + 1
+               fcnt += 1
                pgrec['disp_order'] = fcnt
                pgrec['command'] = self.pgcmd + " -f -FI"
                pgrec['cmd_detail'] = "dates={} {}&tidx={}".format(bdate, edate, tidx)
@@ -486,32 +495,40 @@ class Imma1Subset(PgIMMA, PgSubset):
       aname = anames[0]
       qcnd = "date BETWEEN '{}' AND '{}'".format(bdate, edate)
       if self.PVALS['spcnd']: qcnd += " AND " + self.PVALS['spcnd']
-      tname = "{}_{}".format(aname, tidx)
-      pgrecs = self.pgmget(tname, "*", qcnd, self.LGEREX)
+      mtable = "{}_{}".format(aname, tidx)
+      pgrecs = self.pgmget(mtable, self.get_query_fields(aname), qcnd + " ORDER BY iidx", self.LGEREX)
       rcnt = len(pgrecs['iidx']) if pgrecs else 0
+      if not rcnt: return 0
+
+      # fetch each attm for the whole date chunk in one joined query, hashed by iidx,
+      # instead of one query per attm per record
+      jcnd = "m.iidx = n.iidx AND " + re.sub(r'\b(date|lat|lon)\b', r'm.\1', qcnd)
+      ahashes = {}
+      for a in range(1, acnt):
+         aname = anames[a]
+         if atables[aname]: ahashes[aname] = self.get_attm_hash(mtable, aname, tidx, jcnd)
+      for aname in ('icorereg', 'iicoads', 'iuida'):
+         if aname not in ahashes: ahashes[aname] = self.get_attm_hash(mtable, aname, tidx, jcnd)
+      fhashes = {}
+      for a in range(acnt+1, facnt):
+         aname = anames[a]
+         fhashes[aname] = [(self.get_attm_hash(mtable, aname, tidx, jcnd + cnd) if atables[aname] else {})
+                           for cnd in self.FSCNDS[aname]]
+
       recs = 0
       for r in range(rcnt):
          pgrec = {'icoreloc' : self.onerecord(pgrecs, r)}
-         # quey for all attms
-         qcnd = "iidx = {}".format(pgrec['icoreloc']['iidx'])
+         iidx = pgrec['icoreloc']['iidx']
          for a in range(1, acnt):
             aname = anames[a]
-            if atables[aname]:
-               tname = "{}_{}".format(aname, tidx)
-               pgrec[aname] = self.pgget(tname, "*", qcnd, self.LGEREX)
-            else:
-               pgrec[aname] = None
+            pgrec[aname] = ahashes[aname].get(iidx) if aname in ahashes else None
 
          # process trimming
          if 'icorereg' not in pgrec:
-            aname = "icorereg"
-            tname = "icorereg_{}".format(tidx)
-            pgrec[aname] = self.pgget(tname, "*", qcnd, self.LGEREX)
+            pgrec['icorereg'] = ahashes['icorereg'].get(iidx)
 
          if 'iicoads' not in pgrec:
-            aname = "iicoads"
-            tname = "iicoads_{}".format(tidx)
-            pgrec[aname] = self.pgget(tname, "*", qcnd, self.LGEREX)
+            pgrec['iicoads'] = ahashes['iicoads'].get(iidx)
          elif self.PVALS['iopts']:
             if self.not_match_iopts(pgrec['iicoads']): continue
 
@@ -551,27 +568,49 @@ class Imma1Subset(PgIMMA, PgSubset):
 
          # get and save Uida attm values
          aname = "iuida"
-         tname = "iuida_{}".format(tidx)
-         record = self.pgget(tname, "*", qcnd, self.LGEREX)
-         buf += self.join_attm_fields(aname, record)
+         buf += self.join_attm_fields(aname, ahashes[aname].get(iidx))
 
          # get and save full attm values
          for a in range(acnt+1, facnt):
             aname = anames[a]
-            tname = "{}_{}".format(aname, tidx)
-            for cnd in self.FSCNDS[aname]:
-               if atables[aname]:
-                  record = self.pgget(tname, "*", qcnd + cnd, self.LGEREX)
-               else:
-                  record = None
-
-               buf += ',' + self.join_attm_fields(aname, record)
+            for fhash in fhashes[aname]:
+               buf += ',' + self.join_attm_fields(aname, fhash.get(iidx))
 
          buf += "\n"
          fd.write(buf)
          recs += 1
 
       return recs
+
+   #
+   # get all records of an attm table that join to the icoreloc records under jcnd,
+   # hashed by iidx; keep the first record of an iidx, as pgget() did
+   #
+   def get_attm_hash(self, mtable, aname, tidx, jcnd):
+
+      tname = "{}_{}".format(aname, tidx)
+      pgrecs = self.pgmget("{} m, {} n".format(mtable, tname), self.get_query_fields(aname, 'n.'), jcnd, self.LGEREX)
+      ahash = {}
+      rcnt = len(pgrecs['iidx']) if pgrecs else 0
+      for i in range(rcnt):
+         iidx = pgrecs['iidx'][i]
+         if iidx not in ahash: ahash[iidx] = self.onerecord(pgrecs, i)
+
+      return ahash
+
+   #
+   # get the comma-separated fields to query for an attm: iidx, the selected variables
+   # and the fields needed for quality control and trimming, each prefixed by prefix
+   #
+   def get_query_fields(self, aname, prefix = ''):
+
+      if aname not in self.QFIELDS:
+         flds = ['iidx']
+         if aname in self.PVALS['avars']: flds.extend(self.PVALS['avars'][aname])
+         if aname in self.TRIMFLDS: flds.extend(self.TRIMFLDS[aname])
+         self.QFIELDS[aname] = list(dict.fromkeys(flds))   # unique, in order
+
+      return ', '.join(prefix + fld for fld in self.QFIELDS[aname])
 
    #
    # check if not matching options

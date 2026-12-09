@@ -144,9 +144,13 @@ class FillMonth(PgUtil, PgDBI):
       cmd = self.CMDS['fillicoads'] + file
       self.pgsystem(cmd, self.LGWNEX, 5)
 
-      # zip file
-      cmd = "gzip " + file
-      self.pgsystem(cmd, self.LGWNEX, 5)
+      # zip file, unless a gzipped copy is on file already, which gzip refuses to overwrite
+      zfile = file + ".gz"
+      if op.isfile(zfile):
+         self.pglog("{}: gzipped file exists already, skip gzip {}".format(zfile, file), self.LOGWRN)
+      else:
+         cmd = "gzip " + file
+         self.pgsystem(cmd, self.LGWNEX, 5)
 
       # fillitable
       cmd = self.CMDS['fillitable'] + srange
